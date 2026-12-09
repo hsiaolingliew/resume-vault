@@ -1,0 +1,206 @@
+# 部署与上线清单
+
+把原型变成能收钱的线上产品，按这个顺序做。**目标：3 天内拿到第一个真实付费用户。**
+
+---
+
+## 第 1 天：静态上线（成本 ¥0）
+
+### 1. 代码准备
+
+当前 `index.html` + `app.js` 已经是可运行的完整前端。部署时：
+
+- 保留文件结构，`app.js` 放在同目录
+- 或直接用单文件版 `智能履历总库原型.html`（无需构建，适合快速验证）
+
+### 2. 托管（任选其一）
+
+| 平台                       | 步骤                                       | 成本 |
+| ------------------------ | ---------------------------------------- | -- |
+| **Cloudflare Pages**（推荐） | 推 Git 仓库 → Pages → Build 命令留空 → 输出目录 `/` | ¥0 |
+| Netlify                  | 拖拽文件夹到 app.netlify.com/drop              | ¥0 |
+| GitHub Pages             | 推仓库 → Settings → Pages → 选 main 分支       | ¥0 |
+| Vercel                   | `npx vercel --prod`                      | ¥0 |
+
+> 静态托管拿到的就是线上网址，可以开始收集邮箱和反馈。
+
+### 3. 域名（可选）
+
+约 ¥50–80/年（.com / .cn）。建议用独立域名而非平台默认域名——面向 B 端客户时，域名本身就是信任凭证。
+
+---
+
+## 第 2 天：接真实账号与云端保存
+
+静态版用 localStorage 保存，换设备就丢。要收费就必须做账号 + 云端。
+
+### 推荐方案：Supabase（免费额度足够起步）
+
+**为什么选 Supabase**：自带 Postgres、Auth、Row Level Security（行级权限）、Storage，一套搞定账号/数据/附件，且免费额度足够前 50–200 个用户。
+
+#### 建表
+
+```sql
+-- 用户档案
+create table profiles (
+  id uuid primary key references auth.users on delete cascade,
+  full_name text,
+  email text,
+  plan text default 'free',          -- free | pro_monthly | pro_yearly | pack
+  created_at timestamptz default now()
+);
+
+-- 履历条目（统一表，用 kind 区分类型，便于扩展）
+create table vault_items (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid references auth.users on delete cascade,
+  kind text not null,                -- awards | edu | exams | works | projects
+  title text,
+  org text,
+  start_date date,
+  end_date date,
+  score text,
+  description text,
+  tags text[] default '{}',
+  gpa text,
+  verified boolean default false,
+  visible boolean default true,
+  file_url text,
+  created_at timestamptz default now()
+);
+create index on vault_items(user_id, kind);
+
+-- 简历版本
+create table resumes (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid references auth.users on delete cascade,
+  job_code text,
+  name text,
+  content jsonb,
+  created_at timestamptz default now()
+);
+
+-- 报名记录
+create table applications (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid references auth.users on delete cascade,
+  exam_code text,
+  exam_name text,
+  org text,
+  registered_at timestamptz default now()
+);
+
+-- 付费事件（审计用）
+create table payments (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid references auth.users on delete cascade,
+  kind text,                        -- plan | credit | service
+  amount numeric,
+  label text,
+  created_at timestamptz default now()
+);
+```
+
+#### 行级安全（关键）
+
+```sql
+alter table vault_items enable row level security;
+create policy "own rows" on vault_items
+  for all using (auth.uid() = user_id);
+-- 其余表同理
+```
+
+这条策略保证**任何用户都读不到别人的履历**。这是收费产品的底线——用户敢把成绩单放进来，前提是它绝对私有。
+
+#### 前端接入
+
+```js
+// 在 app.js 中替换 save()/load()
+const SB = supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+
+// 登录
+await SB.auth.signInWithOtp({ email });      // 邮箱魔法链接，无需密码
+
+// 读
+const { data } = await SB.from('vault_items').select('*').eq('user_id', user.id);
+
+// 写
+await SB.from('vault_items').insert({ user_id: user.id, kind, title, ... });
+```
+
+**改造建议**：保留现有 localStorage 作为本地缓存（离线可用、加载快），登录后同步到云端。
+
+---
+
+## 第 3 天：接支付
+
+### 阶段 1：手工开通（0–20 单，先验证付费意愿）
+
+用个人收款码收款，收到后手动改用户的 `plan` 字段并写 `payments` 记录。
+
+**为什么先手工**：接支付 SDK 要 2–3 天且有资质门槛，而"用户到底愿不愿意付 ¥19"这个问题，手工验证最快。拿到 5 单再投入。
+
+### 阶段 2：正式接入
+
+| 地区      | 渠道                           | 门槛              |
+| ------- | ---------------------------- | --------------- |
+| 海外 / 港澳 | Stripe、 Lemon Squeezy、Paddle | 无特殊门槛           |
+| 中国大陆    | 微信支付 / 支付宝                   | **需企业或个体工商户主体** |
+
+**订阅要点**：
+
+- 优先用**托管式**（Paddle / Lemon Squeezy）而非自己接微信支付——它们替你处理税务、账单、退款
+- 提供月付 + 年付（年付给折扣）
+- 到期前 3 天发提醒（用邮件或短信）
+- 提供"取消即停"而非"取消后仍能用满周期"——降低退款纠纷
+
+---
+
+## 上线前必查清单
+
+### 功能
+
+- [ ] 新用户注册后能正常录入履历
+- [ ] 刷新页面、换浏览器后数据仍在
+- [ ] 免费额度：第 1 次契合度正常出分，第 2 次正确模糊
+- [ ] 免费版导出被拦；Pro 版导出成功
+- [ ] Pro 版多版本保存 / 载入 / 删除正常
+- [ ] 报名记录正确回写到总库
+- [ ] 移动端（375px 宽）四个视图均可用
+
+### 安全与隐私（收费产品的底线）
+
+- [ ] 用户 A 无法通过任何途径读到用户 B 的履历
+- [ ] RLS 策略已在所有表启用并验证
+- [ ] 关闭浏览器后履历不可被轻易从本地存储读出（考虑加密）
+- [ ] 授权可撤销、有效期生效
+- [ ] 隐私政策页面已上线（收费必需，尤其面向 B 端）
+
+### 转化
+
+- [ ] 落地页写清"免费诊断什么、付费解锁什么"
+- [ ] 付费墙文案经过至少 5 个真实用户阅读确认
+- [ ] 支付成功页有引导（下一步：导出第一份简历）
+- [ ] 有可用的联系方式与退款说明
+
+---
+
+## 建议的验证顺序（不要跳步）
+
+```
+① 静态上线（0 成本，先有个网址）
+        ↓
+② 收集 20 个真实用户的免费诊断反馈 ← 关键：这里决定产品是否有人要
+        ↓
+③ 接账号 + 云端保存（2–3 天）← 必须有账号才能收费
+        ↓
+④ 手工开通前 5 单付费 ← 验证付费意愿，定价可能要调
+        ↓
+⑤ 正式接支付 + 上线订阅
+        ↓
+⑥ 找 2 家机构做免费试点，采集四个数据做案例
+        ↓
+⑦ 签首份机构年费
+```
+
+**最容易失败的地方是跳过 ②直接埋头做技术。** 免费诊断的真实反馈决定了这个产品有没有人用，而这件事一个下午就能验证。
